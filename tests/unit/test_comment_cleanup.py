@@ -352,6 +352,32 @@ class TestDeleteShowtimeComments:
 
         assert deleted == 0
 
+    def test_author_login_skips_user_lookup(self, github: GitHubInterface) -> None:
+        """When the caller already knows the posting identity (from the comment
+        it just created), ownership is checked against that login and GET /user
+        is never consulted - its 403 fallback guesses github-actions[bot], which
+        is wrong for GitHub App tokens"""
+        comments = [
+            self._bot_comment(1, f"🎪 old\n\n{SHOWTIME_COMMENT_MARKER}", login="my-app[bot]"),
+            self._bot_comment(
+                2, f"🎪 other bot\n\n{SHOWTIME_COMMENT_MARKER}", login="github-actions[bot]"
+            ),
+            self._bot_comment(
+                3, f"🎪 just posted\n\n{SHOWTIME_COMMENT_MARKER}", login="my-app[bot]"
+            ),
+        ]
+
+        with patch.object(github, "get_authenticated_login") as mock_login:
+            with patch.object(github, "get_comments", return_value=comments):
+                with patch.object(github, "delete_comment", return_value=True) as mock_delete:
+                    deleted = github.delete_showtime_comments(
+                        1234, except_id=3, author_login="my-app[bot]"
+                    )
+
+        mock_login.assert_not_called()
+        assert deleted == 1
+        assert [call.args[0] for call in mock_delete.call_args_list] == [1]
+
 
 class TestPostShowtimeComment:
     """Tests for PullRequest._post_showtime_comment"""
@@ -374,10 +400,41 @@ class TestPostShowtimeComment:
         pr._post_showtime_comment("🎪 Showtime deployed environment")
 
         assert call_order == ["post", "delete"]
-        mock_github.delete_showtime_comments.assert_called_once_with(1234, except_id=999)
+        mock_github.delete_showtime_comments.assert_called_once_with(
+            1234, except_id=999, author_login=None
+        )
         posted_body = mock_github.post_comment.call_args.args[1]
         assert posted_body.startswith("🎪 Showtime deployed environment")
         assert SHOWTIME_COMMENT_MARKER in posted_body
+
+    @patch("showtime.core.pull_request.get_github")
+    def test_sweep_uses_posted_comments_author(self, mock_get_github: Mock) -> None:
+        """Ownership comes from the comment this job just posted, so the sweep
+        only touches comments by that same author"""
+        mock_github = Mock()
+        mock_github.post_comment.return_value = {"id": 999, "user": {"login": "my-app[bot]"}}
+        mock_github.delete_showtime_comments.return_value = 0
+        mock_get_github.return_value = mock_github
+
+        pr = PullRequest(1234, [])
+        pr._post_showtime_comment("🎪 Showtime deployed environment")
+
+        mock_github.delete_showtime_comments.assert_called_once_with(
+            1234, except_id=999, author_login="my-app[bot]"
+        )
+
+    @patch("showtime.core.pull_request.get_github")
+    def test_post_failure_deletes_nothing(self, mock_get_github: Mock) -> None:
+        """If the new comment fails to post, the old ones must all survive"""
+        mock_github = Mock()
+        mock_github.post_comment.side_effect = Exception("502 Bad Gateway")
+        mock_get_github.return_value = mock_github
+
+        pr = PullRequest(1234, [])
+        with pytest.raises(Exception, match="502"):
+            pr._post_showtime_comment("🎪 Showtime deployed environment")
+
+        mock_github.delete_showtime_comments.assert_not_called()
 
     @patch("showtime.core.pull_request.get_github")
     def test_cleanup_failure_still_posts(self, mock_get_github: Mock) -> None:

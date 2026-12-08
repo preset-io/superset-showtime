@@ -741,9 +741,15 @@ class PullRequest:
                 print(f"⚠️ Failed to fetch PR description for feature flags: {e}")
 
         if action_needed == "destroy_environment":
+            # Captured before teardown: a confirmed stop removes the show's
+            # labels, so current_show is None once stop_environment returns.
+            stopping_show = self.current_show
             result = self.stop_environment(dry_run_github=dry_run_github, dry_run_aws=dry_run_aws)
-            if result.success and result.show:
-                self._best_effort_comment(self._post_cleanup_comment, result.show, dry_run_github)
+            # Only a confirmed teardown replaces the deployed comment. A failed
+            # or raising Show.stop() leaves it (and the live URL) in place.
+            stopped_show = result.show or stopping_show
+            if result.success and stopped_show:
+                self._best_effort_comment(self._post_cleanup_comment, stopped_show, dry_run_github)
             return SyncResult(
                 result.success,
                 "destroy_environment",
@@ -1206,8 +1212,13 @@ class PullRequest:
         github = get_github()
         posted = github.post_comment(self.pr_number, f"{comment}\n\n{SHOWTIME_COMMENT_MARKER}")
 
+        # The new comment's own author is the authoritative posting identity;
+        # GET /user can't resolve it for every token type (e.g. GitHub Apps).
+        author_login = (posted.get("user") or {}).get("login")
         try:
-            deleted = github.delete_showtime_comments(self.pr_number, except_id=posted["id"])
+            deleted = github.delete_showtime_comments(
+                self.pr_number, except_id=posted["id"], author_login=author_login
+            )
             if deleted:
                 print(f"🧹 Removed {deleted} superseded Showtime comment(s)")
         except Exception as e:

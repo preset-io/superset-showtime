@@ -334,7 +334,12 @@ class GitHubInterface:
                 response.raise_for_status()
                 return False  # Should never reach here
 
-    def delete_showtime_comments(self, pr_number: int, except_id: Optional[int] = None) -> int:
+    def delete_showtime_comments(
+        self,
+        pr_number: int,
+        except_id: Optional[int] = None,
+        author_login: Optional[str] = None,
+    ) -> int:
         """Delete previous Showtime comments authored by this token's own identity
 
         Comment bodies are attacker-controlled on a public PR, so
@@ -351,11 +356,14 @@ class GitHubInterface:
         Args:
             pr_number: PR to clean up
             except_id: Comment id to preserve, e.g. one just posted
+            author_login: Login that owns the comments to sweep, e.g. the
+                author of the comment just posted. Falls back to
+                `get_authenticated_login()` when not given.
 
         Returns:
             Number of comments actually deleted
         """
-        me = self.get_authenticated_login()
+        me = author_login or self.get_authenticated_login()
         deleted = 0
         for comment in self.get_comments(pr_number):
             if comment["id"] == except_id:

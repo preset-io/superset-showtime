@@ -1262,3 +1262,55 @@ def test_pullrequest_authorization_check_local() -> None:
 
     assert authorized is True
     assert debug_info["auth_status"] == "skipped_not_actions"
+
+
+@patch("showtime.core.pull_request.get_github")
+def test_pullrequest_sync_destroy_environment_posts_cleanup_comment_for_stopped_show(
+    mock_get_github: Mock,
+) -> None:
+    """A confirmed teardown must still post the cleanup comment for the show it
+    stopped, even though the refreshed labels no longer carry any show (so
+    current_show is None by the time stop_environment returns)"""
+    mock_github = Mock()
+    mock_get_github.return_value = mock_github
+    labels = ["🎪 🛑 showtime-trigger-stop", "🎪 abc123f 🚦 running", "🎪 🎯 abc123f"]
+    mock_github.get_labels.return_value = []
+
+    pr = PullRequest(1234, labels)
+
+    with patch.object(pr, "_determine_action", return_value="destroy_environment"):
+        with patch.object(pr, "_atomic_claim", return_value=True):
+            with patch("showtime.core.show.Show.stop", return_value=True):
+                with patch.object(pr, "set_active_show"):
+                    with patch.object(pr, "remove_sha_labels"):
+                        with patch.object(pr, "remove_showtime_labels"):
+                            with patch.object(pr, "_post_cleanup_comment") as mock_cleanup:
+                                result = pr.sync("abc123f")
+
+    assert result.success is True
+    assert result.action_taken == "destroy_environment"
+    mock_cleanup.assert_called_once()
+    assert mock_cleanup.call_args.args[0].sha == "abc123f"
+
+
+@patch("showtime.core.pull_request.get_github")
+def test_pullrequest_sync_destroy_environment_stop_raises_skips_cleanup_comment(
+    mock_get_github: Mock,
+) -> None:
+    """Show.stop() raising (not just returning False) must also leave the
+    deployed comment in place: no 'no further charges' comment, so no sweep"""
+    mock_github = Mock()
+    mock_get_github.return_value = mock_github
+    labels = ["🎪 🛑 showtime-trigger-stop", "🎪 abc123f 🚦 running", "🎪 🎯 abc123f"]
+    mock_github.get_labels.return_value = labels
+
+    pr = PullRequest(1234, labels)
+
+    with patch.object(pr, "_atomic_claim", return_value=True):
+        with patch("showtime.core.show.Show.stop", side_effect=RuntimeError("ECS 500")):
+            with patch.object(pr, "_post_showtime_comment") as mock_post:
+                result = pr.sync("abc123f", dry_run_github=True, dry_run_aws=True)
+
+    assert result.success is False
+    mock_post.assert_not_called()
+    mock_github.delete_showtime_comments.assert_not_called()
